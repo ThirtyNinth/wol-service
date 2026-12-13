@@ -1,8 +1,11 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::{filter::LevelFilter, EnvFilter};
 
 use super::run_service;
@@ -31,8 +34,22 @@ pub fn run(command: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Не удалось установить обработчик сигналов");
     }
 
-    sd_notify::notify(true, &[sd_notify::NotifyState::Ready])
-        .unwrap_or_else(|e| error!("Не удалось отправить READY=1: {}", e));
+    // Адрес systemd-сокета читаем один раз и сразу удаляем переменную из
+    // окружения — иначе NOTIFY_SOCKET унаследуют дочерние процессы
+    // (исполняемая команда). Кэшированный адрес используем сами для READY=1
+    // и пингов WATCHDOG=1: sd_notify::notify(unset_env=true, ...) при первом
+    // вызове удаляет переменную, после чего все дальнейшие пинги молча
+    // теряются — systemd убивает службу по Watchdog timeout.
+    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
+    if notify_socket.is_some() {
+        std::env::remove_var("NOTIFY_SOCKET");
+    }
+
+    if let Some(path) = notify_socket.as_deref() {
+        if let Err(e) = notify_systemd(path, "READY=1") {
+            error!(error = %e, "Не удалось отправить READY=1");
+        }
+    }
 
     info!("WOL сервис запущен");
 
@@ -44,20 +61,24 @@ pub fn run(command: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    if heartbeat_interval.is_some() {
-        info!("Systemd watchdog активен");
-    }
-
-    let running_hb = running.clone();
     if let Some(interval) = heartbeat_interval {
-        std::thread::spawn(move || {
-            while running_hb.load(Ordering::SeqCst) {
-                std::thread::sleep(interval);
-                if running_hb.load(Ordering::SeqCst) {
-                    let _ = sd_notify::notify(true, &[sd_notify::NotifyState::Watchdog]);
-                }
+        match notify_socket {
+            None => warn!("Watchdog включён, но NOTIFY_SOCKET отсутствует — пинги невозможны"),
+            Some(path) => {
+                info!("Systemd watchdog активен, интервал пингов {:?}", interval);
+                let running_hb = running.clone();
+                std::thread::spawn(move || {
+                    while running_hb.load(Ordering::SeqCst) {
+                        std::thread::sleep(interval);
+                        if running_hb.load(Ordering::SeqCst) {
+                            if let Err(e) = notify_systemd(&path, "WATCHDOG=1") {
+                                warn!(error = %e, "Не удалось отправить WATCHDOG=1");
+                            }
+                        }
+                    }
+                });
             }
-        });
+        }
     }
 
     run_service(running, &command)?;
@@ -65,5 +86,18 @@ pub fn run(command: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
     // journald зафиксирует её, а не «тихий» успешный останов.
 
     info!("WOL сервис остановлен");
+    Ok(())
+}
+
+/// Отправляет одну systemd-нотификацию («READY=1», «WATCHDOG=1», …)
+/// по заранее прочитанному адресу NOTIFY_SOCKET.
+fn notify_systemd(socket: &OsStr, state: &str) -> std::io::Result<()> {
+    let addr = if let Some(name) = socket.as_bytes().strip_prefix(b"@") {
+        // Абстрактный сокет: systemd задаёт адрес с префиксом '@'.
+        SocketAddr::from_abstract_name(name)?
+    } else {
+        SocketAddr::from_pathname(std::path::Path::new(socket))?
+    };
+    UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
 }
