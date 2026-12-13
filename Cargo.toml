@@ -1,6 +1,6 @@
 [package]
 name = "wol_service"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 authors = ["ThirtyNinth Psh"]
 description = "Listens for Wake-on-LAN magic packets and executes configured command."
